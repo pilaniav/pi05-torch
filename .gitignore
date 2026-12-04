@@ -27,4 +27,5 @@ CLAUDE.md
 /checkpoints/
 /train_results/
 /eval_results/
+/rl_results/
 /wandb/
