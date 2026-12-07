@@ -28,4 +28,5 @@ CLAUDE.md
 /train_results/
 /eval_results/
 /rl_results/
+/rl_env_logs/
 /wandb/
