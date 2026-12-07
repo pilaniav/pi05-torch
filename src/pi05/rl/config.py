@@ -4,7 +4,7 @@ trained with SAC.
 """
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -85,6 +85,12 @@ class RewardConfig:
     base_distance: float = -0.001  # starting guess, tune after first runs
     distance_start_success: float = 0.02  # success rate that turns distance terms on
     distance_ramp_steps: int = 50_000  # env steps after the start to reach full distance weight
+
+    # Action dims per group (R1Pro layout: base 3, torso 4, arm L 7, grip L 1, arm R 7, grip R 1).
+    base_dims: tuple[int, ...] = (0, 1, 2)
+    # Torso and both arms. Grippers are left out: open/close is a jump by design, not jerk.
+    arm_dims: tuple[int, ...] = tuple(range(3, 14)) + tuple(range(15, 22))
+
     # TODO: collision penalty. BEHAVIOR reports no collisions; needs contact checks in sim.
 
 
@@ -138,3 +144,15 @@ def get_rl_config(name: str) -> RLConfig:
     if name not in RL_CONFIGS:
         raise ValueError(f"Unknown RL config {name!r}. Options: {sorted(RL_CONFIGS)}")
     return copy.deepcopy(RL_CONFIGS[name])
+
+
+def config_to_dict(config) -> dict:
+    """
+    Dataclass config -> nested dict of basic types (Path -> str), safe for torch.load.
+    """
+    return asdict(
+        config,
+        dict_factory=lambda items: {
+            key: str(value) if isinstance(value, Path) else value for key, value in items
+        },
+    )
