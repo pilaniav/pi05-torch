@@ -28,6 +28,7 @@ def sinusoidal_time_embedding(
     angle = (2 * math.pi / period)[None, :] * t.to(torch.float64)[:, None]  # (B, dim/2)
     return torch.cat([angle.sin(), angle.cos()], dim=1).to(t.dtype)
 
+
 def make_attention_mask(pad: torch.Tensor, block_start: torch.Tensor) -> torch.Tensor:
     """
     pad         (B, L) bool: True = real token, False = padding
@@ -40,11 +41,21 @@ def make_attention_mask(pad: torch.Tensor, block_start: torch.Tensor) -> torch.T
     both_real = pad[:, None, :] & pad[:, :, None]     # key real AND query real
     return allowed & both_real
 
+
 def make_positions(pad: torch.Tensor) -> torch.Tensor:
     """
     RoPE positions counting only real tokens: pad [1,1,0,1] -> [0,1,1,2].
     """
     return torch.cumsum(pad.long(), dim=1) - 1
+
+
+def mean_over_real_tokens(hidden: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
+    """
+    hidden (B, L, W), pad (B, L) with True = real token -> (B, W), mean over real tokens.
+    """
+    weights = pad.unsqueeze(-1).float()
+    return (hidden.float() * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1)
+
 
 def sample_time(batch_size: int, device: torch.device) -> torch.Tensor:
     """
@@ -52,6 +63,7 @@ def sample_time(batch_size: int, device: torch.device) -> torch.Tensor:
     """
     beta = torch.distributions.Beta(torch.tensor(1.5, device=device), torch.tensor(1.0, device=device))
     return beta.sample((batch_size,)) * 0.999 + 0.001
+
 
 def prefix_suffix_masks(prefix_pad: torch.Tensor, suffix_len: int):
     """
@@ -155,13 +167,18 @@ class Pi05(nn.Module):
         """
         self.paligemma_with_expert.set_gradient_checkpointing(enabled)
 
-    def sample_actions(self, obs: Observation, noise=None, num_steps=None) -> torch.Tensor:
+    def sample_actions(
+        self, obs: Observation, noise=None, num_steps=None, return_summary: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Inference: denoise from pure noise (t=1) to actions (t=0) with Euler steps.
         obs: preprocessed observation
         noise: optional fixed starting noise (B, horizon, action_dim); sampled if None
         num_steps: Euler steps (default: config.num_denoise_steps)
-        returns actions (B, horizon, action_dim)
+        return_summary: also return the VLM summary (B, width), the prefix outputs averaged
+                        over real tokens (used as input features by RL policies).
+
+        returns actions (B, horizon, action_dim), or (actions, summary) if return_summary
         """
         cfg = self.config
         num_steps = num_steps or cfg.num_denoise_steps
@@ -177,7 +194,7 @@ class Pi05(nn.Module):
         positions = make_positions(pad)
 
         # prefix once -> KV cache
-        _, kv_cache = self.paligemma_with_expert.forward_prefix(
+        prefix_out, kv_cache = self.paligemma_with_expert.forward_prefix(
             prefix_embs, positions[:, :Lp], mask[:, :Lp, :Lp]
         )
 
@@ -192,4 +209,10 @@ class Pi05(nn.Module):
             )
             v_t = self.action_out_proj(suffix_out)
             x_t = x_t + dt * v_t
+
+        # RL fine-tuning: also return the VLM summary (input features for the RL nets).
+        if return_summary:
+            return x_t, mean_over_real_tokens(prefix_out, prefix_pad)
+
+        # Normal inference: actions only.
         return x_t
