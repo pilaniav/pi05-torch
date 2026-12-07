@@ -91,6 +91,8 @@ class WebsocketPolicyServer:
         self.metadata = metadata or {}
         self.save_obs_path = save_obs_path  # save the first observation received, then None
 
+        self._next_client_id = 0  # each connection gets its own id (an env, for RL)
+
     def serve_forever(self) -> None:
         asyncio.run(self._run())
 
@@ -103,14 +105,20 @@ class WebsocketPolicyServer:
             max_size=None,  # observations (3 images) exceed the default 1 MB limit
             process_request=health_check,
         ) as server:
+            self._server = server
             logger.info("Serving on ws://%s:%d", self.host, self.port)
-            await server.serve_forever()
+            try:
+                await server.serve_forever()
+            except asyncio.CancelledError:  # server.close() was called: normal stop
+                logger.info("Server closed")
 
     async def _handler(self, connection) -> None:
         """
         One connected client: metadata once, then request/reply until it disconnects.
         """
-        logger.info("Client connected from %s", connection.remote_address)
+        client_id = self._next_client_id
+        self._next_client_id += 1
+        logger.info("Client %d connected from %s", client_id, connection.remote_address)
         await connection.send(packb(self.metadata))
 
         infer_times = []  # ms per action since the last log line
@@ -118,7 +126,7 @@ class WebsocketPolicyServer:
             try:
                 obs = unpackb(await connection.recv())
                 if "reset" in obs:
-                    self.policy.reset()
+                    self._reset(client_id)
                     continue  # no reply: the client does not read one
 
                 if self.save_obs_path is not None:
@@ -126,7 +134,7 @@ class WebsocketPolicyServer:
                 
                 start = time.monotonic()
                 # Blocks the event loop while the model runs: fine, the eval is one client.
-                action = self.policy.act(obs)
+                action = self._act(client_id, obs)
                 infer_ms = (time.monotonic() - start) * 1000
                 await connection.send(packb({"action": action, "server_timing": {"infer_ms": infer_ms}}))
 
@@ -141,7 +149,8 @@ class WebsocketPolicyServer:
                     infer_times = []
 
             except ConnectionClosed:
-                logger.info("Client %s disconnected", connection.remote_address)
+                logger.info("Client %d (%s) disconnected", client_id, connection.remote_address)
+                self._disconnect(client_id)
                 break
             except Exception:
                 logger.exception("Error while serving a request")
@@ -151,6 +160,24 @@ class WebsocketPolicyServer:
                 await connection.close(code=CloseCode.INTERNAL_ERROR, reason="Internal server error")
                 break
 
+    def _act(self, client_id: int, obs: dict):
+        """
+        One observation -> action. client_id is unused here (one shared policy); subclasses
+        override this to route by client, e.g. one env per client for RL.
+        """
+        return self.policy.act(obs)
+
+    def _reset(self, client_id: int) -> None:
+        """
+        Client asked for a reset. client_id is unused here; subclasses route by it.
+        """
+        self.policy.reset()
+
+    def _disconnect(self, client_id: int) -> None:
+        """
+        Client disconnected. Nothing to do here; subclasses can clean up per client.
+        """
+    
     def _save_obs(self, obs: dict) -> None:
         """
         Save the first real observation (for tests and offline checks), only once.
@@ -159,3 +186,39 @@ class WebsocketPolicyServer:
         np.savez(self.save_obs_path, **obs)
         logger.info("Saved observation to %s", self.save_obs_path)
         self.save_obs_path = None
+
+
+class RLPolicyServer(WebsocketPolicyServer):
+    """
+    Policy server for RL fine-tuning; each client is one env (env_id = client_id).
+        train: policy is an OnlineTrainer. Each message also carries the outcome of the last
+               action (success, terminated, truncated); the reply is the next action, or None
+               when the episode has ended.
+        eval:  policy is a PLDPolicy, acting without exploration.
+    """
+
+    def __init__(self, policy, train: bool, **kwargs):
+        super().__init__(policy, **kwargs)
+        self.train = train
+
+    def _act(self, client_id: int, obs: dict):
+        if self.train:
+            # Outcome flags are not part of the observation: take them out first.
+            success = bool(obs.pop("success", False))
+            terminated = bool(obs.pop("terminated", False))
+            truncated = bool(obs.pop("truncated", False))
+            action = self.policy.step(client_id, obs, success, terminated, truncated)
+
+            if self.policy.finished:
+                logger.info("Training finished at %d env steps", self.policy.env_steps)
+                self._server.close()  # serve_forever() returns; the process exits
+        else:
+            action, _, _ = self.policy.act(client_id, obs, explore=False)
+        # Same reply format as eval: (1, A) float32; None when the episode has ended.
+        return None if action is None else action.float().cpu().numpy()[None]
+
+    def _reset(self, client_id: int) -> None:
+        self.policy.reset(client_id)
+
+    def _disconnect(self, client_id: int) -> None:
+        self._reset(client_id)  # a client that left: drop its unfinished episode, as on reset

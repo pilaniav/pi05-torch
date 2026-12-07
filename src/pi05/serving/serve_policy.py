@@ -20,9 +20,14 @@ import torch
 import tyro
 
 from pi05.data_pipeline.download import read_jsonl
-from pi05.serving.policy import B1KPolicy, Policy
-from pi05.serving.websocket_server import WebsocketPolicyServer
+from pi05.serving.policy import B1KBasePolicy, B1KPolicy, Policy
+from pi05.serving.websocket_server import RLPolicyServer, WebsocketPolicyServer
 from pi05.train_config import get_train_config
+
+from pi05.rl.config import get_rl_config
+from pi05.rl.pld import PLDPolicy
+from pi05.rl.trainer import OnlineTrainer
+
 
 logger = logging.getLogger("pi05.serve")
 
@@ -42,6 +47,13 @@ class ServeConfig:
     results_dir: Path = Path("eval_results")  # eval outputs live here, like train_results
     save_obs: bool = False  # save the first observation to results_dir/<task>_obs.npz
 
+    # RL fine-tuning: 
+    #   "none" = plain eval (above)
+    #   pld_train / pld_eval = frozen pi0.5 + PLD.
+    rl: Literal["none", "pld_train", "pld_eval"] = "none"
+    rl_config_name: str = "pld_b1k"  # named config in pi05.rl.config
+    rl_checkpoint: Path | None = None  # RL checkpoint with the trained actor; for pld_eval
+
 
 def find_task_prompt(tasks_file: Path, task_name: str) -> str:
     """
@@ -51,6 +63,37 @@ def find_task_prompt(tasks_file: Path, task_name: str) -> str:
         if record["task_name"] == task_name:
             return record["task"]
     raise ValueError(f"task {task_name!r} not found in {tasks_file}")
+
+
+def build_rl_server(config, policy, prompt, device, save_obs_path) -> RLPolicyServer:
+    """
+    Frozen pi0.5 + PLD residual policy, served for RL training (pld_train) or eval.
+    """
+    rl_config = get_rl_config(config.rl_config_name)
+    
+    # Recorded in RL checkpoints: which base policy the residual was trained on.
+    rl_config.base_config_name = config.config_name
+    rl_config.base_checkpoint_dir = config.checkpoint_dir
+    rl_config.trainer_config.output_dir /= config.task_name  # one folder per task
+
+    base_policy = B1KBasePolicy(policy, prompt)
+    pld_policy = PLDPolicy(
+        base_policy, rl_config.policy_config, rl_config.learner_config.num_critics, device
+    )
+    train = config.rl == "pld_train"
+    if train:
+        served = OnlineTrainer(pld_policy, rl_config, device)
+    else:
+        if config.rl_checkpoint is None:
+            raise ValueError("rl=pld_eval needs --rl-checkpoint")
+        checkpoint = torch.load(config.rl_checkpoint, map_location=device)
+        pld_policy.actor.load_state_dict(checkpoint["actor"])
+        served = pld_policy
+    logger.info("RL mode %s, config %s", config.rl, config.rl_config_name)
+
+    return RLPolicyServer(
+        served, train=train, host=config.host, port=config.port, save_obs_path=save_obs_path
+    )
 
 
 def main(config: ServeConfig) -> None:
@@ -71,20 +114,26 @@ def main(config: ServeConfig) -> None:
     )
     logger.info("Loaded %s on %s (%s)", config.checkpoint_dir, device, dtype)
 
-    wrapper = B1KPolicy(
-        policy,
-        prompt,
-        mode=config.mode,
-        ensemble_size=config.ensemble_size,
-        replan_steps=config.replan_steps,
-    )
-
     save_obs_path = None
     if config.save_obs:
         save_obs_path = config.results_dir / f"{config.task_name}_obs.npz"
-    server = WebsocketPolicyServer(
-        wrapper, host=config.host, port=config.port, save_obs_path=save_obs_path
-    )
+
+    if config.rl == "none":
+        # Plain eval: pi0.5 alone, with temporal ensemble or receding horizon.
+        wrapper = B1KPolicy(
+            policy,
+            prompt,
+            mode=config.mode,
+            ensemble_size=config.ensemble_size,
+            replan_steps=config.replan_steps,
+        )
+        server = WebsocketPolicyServer(
+            wrapper, host=config.host, port=config.port, save_obs_path=save_obs_path
+        )
+    else:
+        # RL: frozen pi0.5 + PLD residual, for training or eval.
+        server = build_rl_server(config, policy, prompt, device, save_obs_path)
+    
     try:
         server.serve_forever()
     except KeyboardInterrupt:  # Ctrl-C: normal way to stop the server
