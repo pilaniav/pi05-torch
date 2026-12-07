@@ -18,7 +18,15 @@ import torch
 from websockets.sync.client import connect
 
 from pi05.models.pi05 import Pi05
-from pi05.serving.policy import CAMERA_KEYS, GRIPPER_DIMS, PROPRIO_KEY, B1KPolicy, Policy
+from pi05.serving.policy import (
+    CAMERA_KEYS,
+    GRIPPER_DIMS,
+    PROPRIO_KEY,
+    B1KBasePolicy,
+    B1KPolicy,
+    Policy,
+    parse_b1k_obs,
+)
 from pi05.serving.websocket_server import WebsocketPolicyServer, packb, unpackb
 from pi05.train_config import get_train_config
 
@@ -75,14 +83,19 @@ def test_ensemble_averages_current_step_and_keeps_newest_grippers():
             assert action[dim] == pytest.approx(expected)
 
 
-@pytest.mark.skipif(not TOKENIZER_PATH.exists(), reason="needs the PaliGemma tokenizer (setup.md 2.1)")
-def test_b1k_policy_acts_and_resets(tmp_path):
+@pytest.mark.skipif(
+    not TOKENIZER_PATH.exists(), reason="needs the PaliGemma tokenizer (setup.md 2.1)"
+)
+def test_b1k_policies(tmp_path):
     """
     Tiny model on CPU: BEHAVIOR obs -> one (1, 23) action per call; reset clears chunks.
+    Also the RL base policy on the same model: normalized chunk + summary, matching infer.
     """
     model_config = get_train_config("dev").model_config
     write_tiny_checkpoint(tmp_path, model_config)
-    policy = Policy(tmp_path, model_config, TOKENIZER_PATH, torch.device("cpu"), dtype=torch.float32)
+    policy = Policy(
+        tmp_path, model_config, TOKENIZER_PATH, torch.device("cpu"), dtype=torch.float32
+    )
     wrapper = B1KPolicy(policy, prompt="turn on the radio")
     rng = np.random.default_rng(0)
 
@@ -96,6 +109,24 @@ def test_b1k_policy_acts_and_resets(tmp_path):
 
     wrapper.reset()
     assert len(wrapper.chunks) == 0
+
+    # RL base policy: same model, normalized chunk + VLM summary (no ensembling).
+    base = B1KBasePolicy(policy, prompt="turn on the radio")
+    obs = fake_obs(rng)
+    chunk, summary = base.infer(obs)
+    assert chunk.shape == (base.action_horizon, base.action_dim)
+    assert chunk.shape == (model_config.action_horizon, ACTION_DIMS)
+    assert summary.shape == (base.summary_dim,)
+    assert chunk.dtype == summary.dtype == torch.float32
+    assert base.normalize_state(obs).shape == (base.state_dim,)
+
+    # The normalized path matches serving: same starting noise -> same robot-units chunk.
+    images, proprio = parse_b1k_obs(obs)
+    torch.manual_seed(0)
+    served = policy.infer(images, proprio, "turn on the radio")
+    torch.manual_seed(0)
+    normalized, _ = policy.infer_normalized(images, proprio, "turn on the radio")
+    np.testing.assert_allclose(base.unnormalize_actions(normalized).numpy(), served, atol=1e-5)
 
 
 class EchoPolicy:
