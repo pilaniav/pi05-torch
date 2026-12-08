@@ -33,6 +33,7 @@ packages = ["src/pi05"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+tmp_path_retention_policy = "none"
 
 [tool.ruff]
 line-length = 100
