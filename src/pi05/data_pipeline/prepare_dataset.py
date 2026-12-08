@@ -73,20 +73,14 @@ class PrepareConfig:
     delete_raw: bool = False  # delete raw_dir after success
 
 
-def reencode_video(
-    src: Path, dst: Path, size: int, keyframe_interval: int, crf: int = 18
-) -> int:
+def write_h264(dst: Path, frames, size: int, keyframe_interval: int, crf: int = 18) -> int:
     """
-    Decode src frame by frame, resize to size x size, write H.264 to dst.
+    Write RGB frames (each (size, size, 3) uint8, any iterable) as H.264 to dst.
 
     Encoded for frame-exact random access: a keyframe every keyframe_interval frames,
     no B-frames (packets stay in display order), constant FPS. Returns the frame count.
     """
-    with av.open(str(src)) as source, av.open(str(dst), mode="w") as target:
-        source_stream = source.streams.video[0]
-        source_stream.thread_type = "AUTO"
-        source_stream.thread_count = CODEC_THREADS
-
+    with av.open(str(dst), mode="w") as target:
         target_stream = target.add_stream("libx264", rate=FPS)
         target_stream.width = size
         target_stream.height = size
@@ -101,13 +95,8 @@ def reencode_video(
         }
 
         num_frames = 0
-        for frame in source.decode(source_stream):
-            if frame.width != frame.height:
-                raise ValueError(f"{src}: expected square frames, got {frame.width}x{frame.height}")
-            pixels = resize_image(frame.to_ndarray(format="rgb24"), size)
-
+        for pixels in frames:
             new_frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
-
             new_frame.pts = num_frames  # frame number = timestamp in units of 1/FPS s
             new_frame.time_base = Fraction(1, FPS)
             for packet in target_stream.encode(new_frame):
@@ -118,6 +107,29 @@ def reencode_video(
             target.mux(packet)
 
     return num_frames
+
+
+def reencode_video(
+    src: Path, dst: Path, size: int, keyframe_interval: int, crf: int = 18
+) -> int:
+    """
+    Decode src frame by frame, resize to size x size, write H.264 to dst (see write_h264).
+    Returns the frame count.
+    """
+    with av.open(str(src)) as source:
+        source_stream = source.streams.video[0]
+        source_stream.thread_type = "AUTO"
+        source_stream.thread_count = CODEC_THREADS
+
+        def resized_frames():
+            for frame in source.decode(source_stream):
+                if frame.width != frame.height:
+                    raise ValueError(
+                        f"{src}: expected square frames, got {frame.width}x{frame.height}"
+                    )
+                yield resize_image(frame.to_ndarray(format="rgb24"), size)
+
+        return write_h264(dst, resized_frames(), size, keyframe_interval, crf)
 
 
 def check_frame_access(path: Path, num_frames: int, num_checks: int = 5, seed: int = 0) -> None:
