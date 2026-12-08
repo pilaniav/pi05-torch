@@ -34,6 +34,7 @@ class LaunchConfig:
     stagger_seconds: float = 60.0  # wait between env starts
     max_restarts: int = 5  # per env, while the server is up
     log_dir: Path = Path("rl_env_logs")  # one log file per env
+    record_dir: Path | None = None  # probe stage: all envs save successful episodes here
 
 
 def server_up(host: str, port: int) -> bool:
@@ -65,6 +66,8 @@ def start_env(config: LaunchConfig, env_index: int) -> subprocess.Popen:
         cmd += ["--num-instances", str(config.num_instances)]
     if config.max_steps:
         cmd += ["--max-steps", str(config.max_steps)]
+    if config.record_dir:
+        cmd += ["--record-dir", str(config.record_dir)]
 
     log_file = open(config.log_dir / f"env{env_index}.log", "a")
     gpu_env = {**os.environ, "OMNIGIBSON_GPU_ID": str(config.gpus[env_index])}

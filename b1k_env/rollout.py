@@ -15,6 +15,10 @@ Usage (start the server first; envs wait for it):
         --num-episodes 2 --max-steps 200
 
     # Many envs: use b1k_env/launch.py, which sets --env-index and --num-envs per env.
+
+    
+Probe stage (collecting data to distill pi0.5): server with --rl pld_probe, envs with
+--record-dir; see pi05/data_pipeline/dataset_writer.py.
 """
 
 import json
@@ -23,6 +27,7 @@ import os
 import random
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import omnigibson as og
@@ -74,6 +79,9 @@ class RolloutConfig:
     # Episode time limit in env steps; None = 2x the mean human demo length (as in eval).
     max_steps: int | None = None
 
+    # Probe stage: save each successful episode as one .npz here (see dataset_writer.py).
+    record_dir: Path | None = None
+
 
 def to_numpy(value):
     """
@@ -112,6 +120,56 @@ class PolicyClient:
         if isinstance(reply, str):  # the server sends its traceback as text on errors
             raise RuntimeError(f"policy server error:\n{reply}")
         return unpackb(reply)["action"]
+
+
+# Dataset camera names (training order) -> BEHAVIOR camera; the obs key adds "::rgb".
+CAMERAS = ("head", "left_wrist", "right_wrist")
+PROPRIO_KEY = "robot_r1::proprio"
+
+
+class EpisodeRecorder:
+    """
+    Keeps one episode's steps in RAM (~450 KB per step: 3 images + proprio + action) and
+    saves it as one .npz if it succeeded; failed episodes are dropped. Each step pairs the
+    obs with the action then applied, as in the demos. dataset_writer.py converts the files.
+    """
+
+    def __init__(self, record_dir: Path, task_name: str, env_index: int):
+        self.record_dir = record_dir
+        self.task_name = task_name
+        self.env_index = env_index
+        record_dir.mkdir(parents=True, exist_ok=True)
+
+    def start(self, instance_id: str) -> None:
+        self.instance_id = instance_id
+        self.images = {camera: [] for camera in CAMERAS}
+        self.proprio, self.actions = [], []
+
+    def add(self, obs: dict, action) -> None:
+        for camera in CAMERAS:
+            key = f"{ROBOT_CAMERA_NAMES['R1Pro'][camera]}::rgb"
+            self.images[camera].append(to_numpy(obs[key])[..., :3])  # drop alpha
+        self.proprio.append(to_numpy(obs[PROPRIO_KEY]).astype(np.float32))
+        self.actions.append(np.asarray(action, dtype=np.float32).reshape(-1))
+
+    def save(self, episode: int) -> Path:
+        """
+        Write atomically: to .partial, then rename, so the writer never sees half a file.
+        """
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = self.record_dir / f"{self.task_name}_env{self.env_index}_ep{episode}_{stamp}.npz"
+        partial = path.with_suffix(".partial")
+        with open(partial, "wb") as f:  # a file handle: savez would otherwise append .npz
+            np.savez_compressed(
+                f,
+                **{camera: np.stack(frames) for camera, frames in self.images.items()},
+                proprio=np.stack(self.proprio),  # (T, 256) raw, as in the demos
+                action=np.stack(self.actions),  # (T, 23) robot units, as executed
+                task_name=self.task_name,
+                instance_id=self.instance_id,
+            )
+        os.replace(partial, path)
+        return path
 
 
 def load_task_episodes(task_name: str) -> list[dict]:
@@ -265,6 +323,10 @@ def main(config: RolloutConfig) -> None:
         raise FileNotFoundError(f"instance files missing for: {missing}")
     log.info("%d instances, max_steps %d", len(pool), max_steps)
 
+    recorder = None
+    if config.record_dir is not None:
+        recorder = EpisodeRecorder(config.record_dir, config.task_name, config.env_index)
+
     client = PolicyClient(config.host, config.port)
     episode = 0
     try:
@@ -274,22 +336,27 @@ def main(config: RolloutConfig) -> None:
             obs = flatten_obs_dict(env.reset()[0])
             action = client.send(obs)
 
+            if recorder:
+                recorder.start(instance_id)
+
             # Step until the server replies None (it saw terminated or truncated).
             steps, success = 0, False
             while action is not None:
-                obs, _, terminated, truncated, info = env.step(action, n_render_iterations=1)
+                if recorder:
+                    recorder.add(obs, action)  # obs_t with the action applied to it, as in demos
+                raw_obs, _, terminated, truncated, info = env.step(action, n_render_iterations=1)
+                obs = flatten_obs_dict(raw_obs)
                 steps += 1
                 success = bool(info["done"]["success"])
                 action = client.send(
-                    flatten_obs_dict(obs),
-                    success=success,
-                    terminated=terminated,
-                    truncated=truncated,
+                    obs, success=success, terminated=terminated, truncated=truncated
                 )
             log.info(
                 "episode %d  instance %s  steps %d  success %s",
                 episode, instance_id, steps, success,
             )
+            if recorder and success:
+                log.info("saved %s", recorder.save(episode))
             episode += 1
     except ConnectionClosed:
         log.info("policy server closed the connection (training finished or server stopped)")
