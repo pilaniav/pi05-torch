@@ -3,6 +3,7 @@ PLD (residual RL): a small actor adds a bounded correction to a frozen base poli
 The actor and critics here are trained with SAC; the base policy is never updated.
 """
 
+import random
 from typing import Protocol
 
 import torch
@@ -236,3 +237,32 @@ class PLDPolicy:
 
         action = a_base + self.config.residual_scale * residual
         return self.base_policy.unnormalize_actions(action), actor_obs, residual
+
+
+class ProbePolicy:
+    """
+    PLD Probe stage: per episode, the base policy acts alone for a random number of steps,
+    then base + residual until the end. Same act() / reset() as PLDPolicy, so the policy
+    server serves it the same way (no training).
+    """
+
+    def __init__(self, policy: PLDPolicy, max_handover_steps: int, seed: int = 0):
+        self.policy = policy
+        self.max_handover_steps = max_handover_steps
+        self.rng = random.Random(seed)
+        self.episodes = {}  # env_id -> {"handover": step the residual turns on, "step": n}
+
+    def act(self, env_id, obs, explore=False):
+        episode = self.episodes.setdefault(
+            env_id, {"handover": self.rng.randint(0, self.max_handover_steps), "step": 0}
+        )
+        use_residual = episode["step"] >= episode["handover"]
+        episode["step"] += 1
+        return self.policy.act(env_id, obs, explore=explore, use_residual=use_residual)
+
+    def reset(self, env_id) -> None:
+        """
+        New episode in env_id: a new handover step on its next act().
+        """
+        self.episodes.pop(env_id, None)
+        self.policy.reset(env_id)

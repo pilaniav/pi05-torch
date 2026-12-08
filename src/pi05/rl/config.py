@@ -58,11 +58,14 @@ class PLDConfig:
     num_layers: int = 3  # hidden layers per MLP
     replan_steps: int = 10  # chunk steps executed before the base policy is called again
     use_prefix_features: bool = True  # also feed the base model's VLM summary to the MLPs
-    # TODO: Probe stage (collect data to distill into the base policy): each rollout runs the
-    #       base policy alone for a random number of steps, then base + residual until the end.
-    #       Why: the data then starts from states the base policy really reaches, small mistakes
-    #       included, and shows the residual recovering from them; this is what the distilled
-    #       policy will face when it runs alone.
+
+    # Probe stage (collects data to distill into the base policy): each episode, the base
+    # policy acts alone for a random number of steps in [0, probe_max_handover_steps], then
+    # base + residual until the end.
+    # Why: the data then starts from states the base policy really reaches, small mistakes
+    # included, and shows the residual recovering from them; this is what the distilled
+    # policy will face when it runs alone.
+    probe_max_handover_steps: int = 500
 
 
 @dataclass

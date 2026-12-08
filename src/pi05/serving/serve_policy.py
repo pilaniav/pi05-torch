@@ -25,7 +25,7 @@ from pi05.serving.websocket_server import RLPolicyServer, WebsocketPolicyServer
 from pi05.train_config import get_train_config
 
 from pi05.rl.config import get_rl_config
-from pi05.rl.pld import PLDPolicy
+from pi05.rl.pld import PLDPolicy, ProbePolicy
 from pi05.rl.trainer import OnlineTrainer
 
 
@@ -47,10 +47,13 @@ class ServeConfig:
     results_dir: Path = Path("eval_results")  # eval outputs live here, like train_results
     save_obs: bool = False  # save the first observation to results_dir/<task>_obs.npz
 
-    # RL fine-tuning: 
-    #   "none" = plain eval (above)
-    #   pld_train / pld_eval = frozen pi0.5 + PLD.
-    rl: Literal["none", "pld_train", "pld_eval"] = "none"
+    # RL fine-tuning:
+    #   none       = plain eval (above): pi0.5 alone
+    #   pld_train  = frozen pi0.5 + PLD residual, trained online with SAC
+    #   pld_eval   = frozen pi0.5 + trained residual (--rl-checkpoint), no training
+    #   pld_probe  = per episode: pi0.5 alone for a random number of steps, then
+    #                pi0.5 + trained residual; collects data to distill into pi0.5
+    rl: Literal["none", "pld_train", "pld_eval", "pld_probe"] = "none"
     rl_config_name: str = "pld_b1k"  # named config in pi05.rl.config
     rl_checkpoint: Path | None = None  # RL checkpoint with the trained actor; for pld_eval
 
@@ -83,12 +86,14 @@ def build_rl_server(config, policy, prompt, device, save_obs_path) -> RLPolicySe
     train = config.rl == "pld_train"
     if train:
         served = OnlineTrainer(pld_policy, rl_config, device)
-    else:
+    else:  # pld_eval or pld_probe: trained actor, no training
         if config.rl_checkpoint is None:
-            raise ValueError("rl=pld_eval needs --rl-checkpoint")
+            raise ValueError(f"rl={config.rl} needs --rl-checkpoint")
         checkpoint = torch.load(config.rl_checkpoint, map_location=device)
         pld_policy.actor.load_state_dict(checkpoint["actor"])
         served = pld_policy
+        if config.rl == "pld_probe":
+            served = ProbePolicy(pld_policy, rl_config.policy_config.probe_max_handover_steps)   
     logger.info("RL mode %s, config %s", config.rl, config.rl_config_name)
 
     return RLPolicyServer(

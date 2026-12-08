@@ -202,20 +202,28 @@ class RLPolicyServer(WebsocketPolicyServer):
         self.train = train
 
     def _act(self, client_id: int, obs: dict):
-        if self.train:
-            # Outcome flags are not part of the observation: take them out first.
-            success = bool(obs.pop("success", False))
-            terminated = bool(obs.pop("terminated", False))
-            truncated = bool(obs.pop("truncated", False))
-            action = self.policy.step(client_id, obs, success, terminated, truncated)
+        # Outcome flags are not part of the observation: take them out first. 
+        # Our rollout client sends them, BEHAVIOR's eval client sends none (all False).
+        success = bool(obs.pop("success", False))
+        terminated = bool(obs.pop("terminated", False))
+        truncated = bool(obs.pop("truncated", False))
 
+        if self.train:
+            action = self.policy.step(client_id, obs, success, terminated, truncated)
             if self.policy.finished:
                 logger.info("Training finished at %d env steps", self.policy.env_steps)
                 self._server.close()  # serve_forever() returns; the process exits
+        elif terminated or truncated:
+            self.policy.reset(client_id)
+            action = None  # episode over
         else:
             action, _, _ = self.policy.act(client_id, obs, explore=False)
-        # Same reply format as eval: (1, A) float32; None when the episode has ended.
-        return None if action is None else action.float().cpu().numpy()[None]
+
+        if action is None:
+            return None  # episode over: the client resets the env
+        
+        # Same reply format as eval: torch (A,) -> numpy (1, A) float32.
+        return action.float().cpu().numpy()[None]
 
     def _reset(self, client_id: int) -> None:
         self.policy.reset(client_id)
